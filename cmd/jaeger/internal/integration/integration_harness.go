@@ -132,7 +132,7 @@ func (s *E2EStorageIntegration) binaryEnv(lookupEnv func(string) (string, bool))
 // it also initialize the SpanWriter and SpanReader below.
 // This function should be called before any of the tests start.
 func (s *E2EStorageIntegration) e2eInitialize(t *testing.T, storage string) {
-	// API v3 has no FindTraceIDs endpoint.
+	// API v3 has no FindTraceIDs endpoint, so the suite finds traces through FindSpans.
 	s.Capabilities = s.Capabilities.WithoutTraceIDSearch()
 	logger := zaptest.NewLogger(t, zaptest.WrapOptions(zap.AddCaller()))
 	if s.BinaryName == "" {

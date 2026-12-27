@@ -27,6 +27,27 @@ const (
 	spanSearchTimeRangeTest    = "SearchTimeRange/Spans"
 	summarySearchTimeRangeTest = "SearchTimeRange/TraceSummaries"
 
+	// The FindTraces query cases that need an event, scope or link tag on the span search path.
+	// RFC 0005 §5.1 says an unqualified span search does not match those tags, so a reader that
+	// searches by spans skips them. The trace-ID search in direct mode runs them.
+	findTagsInOneSpotLogsTest               = "FindTraces/Tags_in_one_spot_-_Logs"
+	findTagsInDifferentSpotsTest            = "FindTraces/Tags_in_different_spots"
+	findTagsOperationDurationRangeTest      = "FindTraces/Tags_+_Operation_name_+_Duration_range"
+	findMultiSpotOperationTest              = "FindTraces/Multi-spot_Tags_+_Operation_name"
+	findMultiSpotOperationMaxDurationTest   = "FindTraces/Multi-spot_Tags_+_Operation_name_+_max_Duration"
+	findMultiSpotOperationDurationRangeTest = "FindTraces/Multi-spot_Tags_+_Operation_name_+_Duration_range"
+	findMultiSpotDurationRangeTest          = "FindTraces/Multi-spot_Tags_+_Duration_range"
+	findMultiSpotMaxDurationTest            = "FindTraces/Multi-spot_Tags_+_max_Duration"
+	findScopeAttributesTest                 = "FindTraces/Scope_Attributes"
+	findLinkAttributesTest                  = "FindTraces/Link_Attributes"
+
+	// The FindTraces query cases whose tag value is a pattern. The trace-ID search reads a legacy
+	// tag value as a regular expression, so `same\*` matches the value `same*` and `same.*`
+	// matches every value that starts with `same`. A span search compares the value literally, so
+	// it finds nothing for these cases.
+	findTagEscapedOperatorMaxDurationTest = "FindTraces/Tag_escaped_operator_+_Operation_name_+_max_Duration"
+	findTagWildcardRegexTest              = "FindTraces/Tag_wildcard_regex"
+
 	// Filter cases on built-in fields that a backend's lowering does not map, which the levels and
 	// operators of its FilterCapabilities are too coarse to say. A case on a level or an operator
 	// needs no entry here: the battery reads the declaration and expects a refusal instead.
@@ -119,6 +140,10 @@ type Capabilities struct {
 	// later request. A deployment whose requests may be answered by different replicas does not
 	// have this, so a record that is missing from a result does not show that the reader excluded it.
 	nonRepeatableReads bool
+	// traceIDSearchUnsupported excuses a reader whose query service has no call that returns trace
+	// IDs, such as the e2e adapter, which uses Query API v3. The suite finds its traces through
+	// FindSpans and GetTraces instead of FindTraceIDs.
+	traceIDSearchUnsupported bool
 	// List of tests which to be skipped (exact name or substring)
 	skipList []string
 }
@@ -176,6 +201,12 @@ func (c Capabilities) ReadsAreRepeatable() bool {
 	return !c.nonRepeatableReads
 }
 
+// SupportsTraceIDSearch returns true if the reader answers FindTraceIDs, which the suite uses to
+// find traces. A reader that does not is searched through FindSpans and GetTraces.
+func (c Capabilities) SupportsTraceIDSearch() bool {
+	return !c.traceIDSearchUnsupported
+}
+
 // SearchRequiresServiceName returns true if the storage backend cannot serve a search that
 // omits the service name.
 func (c Capabilities) SearchRequiresServiceName() bool {
@@ -198,10 +229,29 @@ func (c Capabilities) WithoutPagination() Capabilities {
 	return c
 }
 
-// WithoutTraceIDSearch skips the trace-ID search assertions for the e2e adapter,
-// which uses Query API v3 and cannot call the storage API's FindTraceIDs method.
+// WithoutTraceIDSearch declares a reader that cannot answer FindTraceIDs, which the e2e adapter
+// cannot, since it uses Query API v3. The suite then finds traces through FindSpans and GetTraces.
+// The two subtests that call FindTraceIDs directly are skipped, and so are the FindTraces query
+// cases that need an event, scope or link tag on the span search path (RFC 0005 §5.1), and the
+// cases whose tag value is a pattern, which the span search compares literally.
 func (c Capabilities) WithoutTraceIDSearch() Capabilities {
-	c.skipList = append(append([]string(nil), c.skipList...), traceIDPaginationTest, traceIDSearchTimeRangeTest)
+	c.traceIDSearchUnsupported = true
+	c.skipList = append(append([]string(nil), c.skipList...),
+		traceIDPaginationTest,
+		traceIDSearchTimeRangeTest,
+		findTagsInOneSpotLogsTest,
+		findTagsInDifferentSpotsTest,
+		findTagsOperationDurationRangeTest,
+		findMultiSpotOperationTest,
+		findMultiSpotOperationMaxDurationTest,
+		findMultiSpotOperationDurationRangeTest,
+		findMultiSpotDurationRangeTest,
+		findMultiSpotMaxDurationTest,
+		findScopeAttributesTest,
+		findLinkAttributesTest,
+		findTagEscapedOperatorMaxDurationTest,
+		findTagWildcardRegexTest,
+	)
 	return c
 }
 

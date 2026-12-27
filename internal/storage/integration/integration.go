@@ -10,6 +10,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"math"
 	"os"
 	"regexp"
@@ -217,7 +218,7 @@ func (s *StorageIntegration) testGetServices(t *testing.T) {
 				// before anything else, where a zero value panics, and the memory store
 				// rejects a non-positive depth. 100 is what Cassandra and Elasticsearch
 				// default to when the field is unset, and it exceeds the whole corpus.
-				iterTraces := s.TraceReader.FindTraces(context.Background(), tracestore.TraceQueryParams{
+				iterTraces := s.findTraces(context.Background(), tracestore.TraceQueryParams{
 					ServiceName:  service,
 					Attributes:   pcommon.NewMap(),
 					StartTimeMin: time.Now().Add(-2 * time.Hour),
@@ -445,7 +446,7 @@ func (s *StorageIntegration) testFindTraces(t *testing.T) {
 		t.Run(queryTestCase.Caption, func(t *testing.T) {
 			s.skipIfNeeded(t)
 			expected := expectations[i]
-			actual := s.findTracesByQuery(t, queryTestCase.Query.ToTraceQueryParams(t), expected)
+			actual := s.waitForTraces(t, queryTestCase.Query.ToTraceQueryParams(t), expected)
 			CompareTraceSlices(t, expected, actual)
 		})
 	}
@@ -542,7 +543,7 @@ func (s *StorageIntegration) testFindTracesWithoutServiceName(t *testing.T) {
 		SearchDepth:  10,
 	}
 
-	actual := s.findTracesByQuery(t, query, expected)
+	actual := s.waitForTraces(t, query, expected)
 
 	services := make([]string, 0, len(actual))
 	for _, trace := range actual {
@@ -575,7 +576,7 @@ func (s *StorageIntegration) testFindTracesWithSubSecondWindow(t *testing.T) {
 	// This search waits until both traces are searchable. A backend that indexes asynchronously
 	// can expose one trace before the other, and the subtest for that trace then passes for a
 	// backend that drops or rounds the bound that excludes the other.
-	s.findTracesByQuery(t, windowQuery(0, time.Second), s.Corpus.SubSecondWindow)
+	s.waitForTraces(t, windowQuery(0, time.Second), s.Corpus.SubSecondWindow)
 	tests := []struct {
 		name     string
 		from     time.Duration
@@ -597,16 +598,135 @@ func (s *StorageIntegration) testFindTracesWithSubSecondWindow(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			actual := s.findTracesByQuery(t, windowQuery(test.from, test.to), test.expected)
+			actual := s.waitForTraces(t, windowQuery(test.from, test.to), test.expected)
 			CompareTraceSlices(t, test.expected, actual)
 		})
 	}
 }
 
-func (s *StorageIntegration) findTracesByQuery(t *testing.T, query *tracestore.TraceQueryParams, expected []ptrace.Traces) []ptrace.Traces {
+// SpanFinder is the search that a reader without trace-ID search is found through: the e2e
+// suite's query service has no call that returns trace IDs. The suite collects the trace IDs of
+// a search from the spans that match it, and loads the whole traces by ID through GetTraces.
+// findTraces picks this path when Capabilities.SupportsTraceIDSearch is false. Every
+// tracestore.Reader satisfies it, since the Reader interface includes FindSpans.
+type SpanFinder interface {
+	FindSpans(ctx context.Context, query tracestore.SpanQueryParams) iter.Seq2[tracestore.PageChunk[ptrace.Traces], error]
+}
+
+// wholeTraceFinder is a reader that answers a search for whole traces directly, as the e2e reader
+// does through FindTraces of Query API v3. The suite uses it for a reader whose query service has
+// no span search, because the span path cannot answer there.
+type wholeTraceFinder interface {
+	FindTraces(ctx context.Context, query tracestore.TraceQueryParams) iter.Seq2[[]ptrace.Traces, error]
+}
+
+// findTraceParamsBySpans follows every page of the spans that match the span-level conditions of query,
+// and returns the ID of each trace that has one of them, once, in the order the search found it.
+func findTraceParamsBySpans(ctx context.Context, finder SpanFinder, query tracestore.TraceQueryParams) ([]tracestore.GetTraceParams, error) {
+	shaped := query.ToFilterShape()
+	spanQuery := tracestore.SpanQueryParams{
+		StartTimeMin: shaped.StartTimeMin,
+		StartTimeMax: shaped.StartTimeMax,
+		Filter:       shaped.Filter,
+		Pagination:   tracestore.Pagination{PageSize: tracestore.MaxPageSize},
+	}
+	if shaped.Filter != nil {
+		filter, err := tracestore.FinalizeFilter(shaped.Filter)
+		if err != nil {
+			return nil, err
+		}
+		spanQuery.Filter = filter
+	}
+	seen := make(map[pcommon.TraceID]bool)
+	var ids []tracestore.GetTraceParams
+	for {
+		var next tracestore.PageToken
+		for chunk, err := range finder.FindSpans(ctx, spanQuery) {
+			if err != nil {
+				return nil, err
+			}
+			for _, rs := range chunk.Results.ResourceSpans().All() {
+				for _, ss := range rs.ScopeSpans().All() {
+					for _, span := range ss.Spans().All() {
+						if !seen[span.TraceID()] {
+							seen[span.TraceID()] = true
+							ids = append(ids, tracestore.GetTraceParams{TraceID: span.TraceID()})
+						}
+					}
+				}
+			}
+			next = chunk.NextPageToken
+		}
+		if next == "" {
+			return ids, nil
+		}
+		spanQuery.Pagination.PageToken = next
+	}
+}
+
+// findTraces returns the whole traces that query selects. The capability of the reader under test
+// chooses how the IDs are found: FindTraceIDs when the reader supports trace-ID search, and
+// the spans that match the query otherwise.
+func (s *StorageIntegration) findTraces(ctx context.Context, query tracestore.TraceQueryParams) iter.Seq2[[]ptrace.Traces, error] {
+	return func(yield func([]ptrace.Traces, error) bool) {
+		if !s.Capabilities.SupportsTraceIDSearch() {
+			// A reader whose query service has no span search cannot answer the span path, so the
+			// search for whole traces answers it when the reader offers one.
+			if finder, ok := s.TraceReader.(wholeTraceFinder); ok {
+				caps, err := s.TraceReader.SearchCapabilities(ctx)
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+				if !caps.SpanSearch {
+					for traces, err := range finder.FindTraces(ctx, query) {
+						if !yield(traces, err) || err != nil {
+							return
+						}
+					}
+					return
+				}
+			}
+			params, err := findTraceParamsBySpans(ctx, s.TraceReader, query)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if len(params) == 0 {
+				return
+			}
+			for traces, err := range s.TraceReader.GetTraces(ctx, params...) {
+				if !yield(traces, err) || err != nil {
+					return
+				}
+			}
+			return
+		}
+		for chunk, err := range s.TraceReader.FindTraceIDs(ctx, query) {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if len(chunk.Results) == 0 {
+				continue
+			}
+			params := make([]tracestore.GetTraceParams, len(chunk.Results))
+			for i, id := range chunk.Results {
+				params[i] = tracestore.GetTraceParams(id)
+			}
+			for traces, err := range s.TraceReader.GetTraces(ctx, params...) {
+				if !yield(traces, err) || err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (s *StorageIntegration) waitForTraces(t *testing.T, query *tracestore.TraceQueryParams, expected []ptrace.Traces) []ptrace.Traces {
 	var traces []ptrace.Traces
 	found := s.waitForCondition(t, func(t *testing.T) bool {
-		iterTraces := s.TraceReader.FindTraces(context.Background(), *query)
+		iterTraces := s.findTraces(context.Background(), *query)
 		var err error
 		traces, err = jiter.CollectWithErrors(jptrace.AggregateTraces(iterTraces))
 		if err != nil {

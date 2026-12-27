@@ -89,6 +89,52 @@ func TestEveryBackendConstructorDeclaresRepeatableReads(t *testing.T) {
 	}
 }
 
+func TestSupportsTraceIDSearch(t *testing.T) {
+	assert.True(t, Capabilities{}.SupportsTraceIDSearch(), "the zero value runs the trace-ID search")
+	assert.False(t, Capabilities{}.WithoutTraceIDSearch().SupportsTraceIDSearch())
+}
+
+func TestWithoutTraceIDSearchKeepsItsSkips(t *testing.T) {
+	// The two subtests that call FindTraceIDs directly stay skipped for a reader without it.
+	list := Capabilities{}.WithoutTraceIDSearch().SkipList()
+	assert.Contains(t, list, traceIDPaginationTest)
+	assert.Contains(t, list, traceIDSearchTimeRangeTest)
+}
+
+func TestWithoutTraceIDSearchSkipsSpanSearchQueryCases(t *testing.T) {
+	// The FindTraces cases that need an event, scope or link tag on the span search path are
+	// skipped for a reader without the trace-ID search, and run in direct mode.
+	list := Capabilities{}.WithoutTraceIDSearch().SkipList()
+	assert.Contains(t, list, findTagsInOneSpotLogsTest)
+	assert.Contains(t, list, findTagsInDifferentSpotsTest)
+	assert.Contains(t, list, findTagsOperationDurationRangeTest)
+	assert.Contains(t, list, findMultiSpotOperationTest)
+	assert.Contains(t, list, findMultiSpotOperationMaxDurationTest)
+	assert.Contains(t, list, findMultiSpotOperationDurationRangeTest)
+	assert.Contains(t, list, findMultiSpotDurationRangeTest)
+	assert.Contains(t, list, findMultiSpotMaxDurationTest)
+	assert.Contains(t, list, findScopeAttributesTest)
+	assert.Contains(t, list, findLinkAttributesTest)
+}
+
+func TestWithoutTraceIDSearchSkipsPatternTagCases(t *testing.T) {
+	// The FindTraces cases whose tag value is a pattern are skipped for a reader without the
+	// trace-ID search: the span search compares the value literally, so it cannot return them.
+	list := Capabilities{}.WithoutTraceIDSearch().SkipList()
+	assert.Contains(t, list, findTagEscapedOperatorMaxDurationTest)
+	assert.Contains(t, list, findTagWildcardRegexTest)
+}
+
+func TestEveryBackendSupportsTraceIDSearch(t *testing.T) {
+	// Every backend in the direct suite answers FindTraceIDs, so the suite keeps its trace-ID
+	// path; only the e2e setup declares otherwise.
+	for name, backend := range backends {
+		t.Run(name, func(t *testing.T) {
+			assert.True(t, backend().SupportsTraceIDSearch())
+		})
+	}
+}
+
 func TestBackendSkipListsHaveNoDuplicates(t *testing.T) {
 	// A repeated entry is harmless to skipIfNeeded but marks a list that was edited without
 	// being read.

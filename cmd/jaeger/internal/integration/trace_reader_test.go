@@ -129,6 +129,59 @@ func TestTraceReaderFindSpansPreservesPagination(t *testing.T) {
 	assert.Equal(t, tracestore.PageToken("next-page"), chunks[1].NextPageToken)
 }
 
+type refusingSpansClient struct {
+	api_v3.QueryServiceClient
+	callErr error
+	recvErr error
+}
+
+func (c *refusingSpansClient) FindSpans(_ context.Context, _ *api_v3.FindSpansRequest, _ ...grpc.CallOption) (api_v3.QueryService_FindSpansClient, error) {
+	if c.callErr != nil {
+		return nil, c.callErr
+	}
+	return refusingSpansStream{err: c.recvErr}, nil
+}
+
+type refusingSpansStream struct {
+	grpc.ClientStream
+	err error
+}
+
+func (s refusingSpansStream) Recv() (*api_v3.FindSpansResponse, error) {
+	return nil, s.err
+}
+
+func TestTraceReaderFindSpansReportsRefusalAsUnsupported(t *testing.T) {
+	refusal := status.Error(codes.Unimplemented, "this storage backend cannot serve this query filter")
+	t.Run("call returns Unimplemented", func(t *testing.T) {
+		reader := &traceReader{client: &refusingSpansClient{callErr: refusal}}
+		var got error
+		for _, err := range reader.FindSpans(context.Background(), tracestore.SpanQueryParams{}) {
+			got = err
+		}
+		require.ErrorIs(t, got, errors.ErrUnsupported)
+		assert.ErrorContains(t, got, "this storage backend cannot serve this query filter")
+	})
+	t.Run("stream returns Unimplemented", func(t *testing.T) {
+		reader := &traceReader{client: &refusingSpansClient{recvErr: refusal}}
+		var got error
+		for _, err := range reader.FindSpans(context.Background(), tracestore.SpanQueryParams{}) {
+			got = err
+		}
+		require.ErrorIs(t, got, errors.ErrUnsupported)
+		assert.ErrorContains(t, got, "this storage backend cannot serve this query filter")
+	})
+	t.Run("InvalidArgument stays a status", func(t *testing.T) {
+		reader := &traceReader{client: &refusingSpansClient{callErr: status.Error(codes.InvalidArgument, "bad filter")}}
+		var got error
+		for _, err := range reader.FindSpans(context.Background(), tracestore.SpanQueryParams{}) {
+			got = err
+		}
+		assert.Equal(t, codes.InvalidArgument, status.Code(got))
+		assert.NotErrorIs(t, got, errors.ErrUnsupported)
+	})
+}
+
 func TestTraceReaderFindTraceIDsPreservesNextPageToken(t *testing.T) {
 	t.Skip("The API v3 query service does not expose FindTraceIDs.")
 }
@@ -272,7 +325,7 @@ func (s *headerRecordingQueryServer) GetServices(ctx context.Context, _ *api_v3.
 	return &api_v3.GetServicesResponse{}, nil
 }
 
-func (s *headerRecordingQueryServer) FindTraces(_ *api_v3.FindTracesRequest, stream api_v3.QueryService_FindTracesServer) error {
+func (s *headerRecordingQueryServer) FindSpans(_ *api_v3.FindSpansRequest, stream api_v3.QueryService_FindSpansServer) error {
 	s.recordHeaders(stream.Context())
 	return nil
 }
@@ -304,8 +357,8 @@ func TestTraceReaderSendsHeaders(t *testing.T) {
 
 			_, err = reader.GetServices(context.Background())
 			require.NoError(t, err)
-			query := tracestore.TraceQueryParams{Attributes: pcommon.NewMap()}
-			for _, err := range reader.FindTraces(context.Background(), query) {
+			query := tracestore.SpanQueryParams{Pagination: tracestore.Pagination{PageSize: 10}}
+			for _, err := range reader.FindSpans(context.Background(), query) {
 				require.NoError(t, err)
 			}
 
